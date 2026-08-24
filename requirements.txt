@@ -1,0 +1,8 @@
+streamlit
+pymupdf
+sentence-transformers
+scikit-learn
+torch
+transformers
+google-generativeai
+python-dotenv

@@ -1,0 +1,16 @@
+venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.env
+pdfs/*.pdf
+pdf/*.pdf
+*.pdf
+test_output_*.txt
+_patch_*.py
+_build_modules.py
+_do_refactor.py
+_test_p0.py
+_verify.py
+diag_headings.py
