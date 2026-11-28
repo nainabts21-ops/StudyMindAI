@@ -15,11 +15,24 @@ from structure.sections import (
     build_section_hierarchy, build_hierarchy, create_chunks
 )
 from summarization.sentence_utils import to_bullets, clean_list_notes
-from summarization.topic_explainer import generate_topic_explanation
+from summarization.topic_explainer import generate_topic_explanation, format_preserved_section
+from summarization.renderer import (
+    render_section_blocks, split_bullets, render_image_placeholder,
+    UncertaintyLog,
+)
+import config as _cfg
 from summarization.fallback_summarizer import summarize_chunk
 from revision.revision import generate_quick_revision, generate_key_takeaways
+# --- New modules ---
+from classification.doc_classifier import classify_document, _TYPE_LABELS, CONFIDENCE_THRESHOLD
+from extraction.ir_builder import build_ir
+from summarization.chunker import chunk_ir, chunks_to_qa_strings
+from summarization.validator import validate_summary
+from summarization.strategies import get_strategy
+from summarization.security import sanitize_document_text
+from summarization.llm_client import summarize_section, summarize_full_document, is_available as llm_available
 
-def generate_summary(text):
+def generate_summary(text, doc_type_override: str = None):
     load_models()
 
     # Reset all document-specific state so no data from a previous PDF leaks.
@@ -28,6 +41,7 @@ def generate_summary(text):
     DOCUMENT_DATA["vectorizer"] = None
     DOCUMENT_DATA["tfidf_matrix"] = None
     DOCUMENT_DATA["section_lines"] = []
+    DOCUMENT_DATA["_page1_metadata"] = []
 
     # Accept either:
     # 1. structured page/block data (list) — normal pipeline path from
@@ -41,12 +55,39 @@ def generate_summary(text):
         # continue to work (they both expect a string, not block dicts).
         structured_blocks = []
         text_parts = []
+        doc_metadata_lines = []   # page-1 metadata kept for resume Details
 
         for page in text:
             for block in page.get("blocks", []):
                 block_type = block.get("block_type", block.get("type", "text"))
 
-                if block_type in {"running_header", "running_footer", "image"}:
+                # Keep page-1 metadata (name/contact/links) for the resume
+                # Details section; other pages and other types still skipped.
+                if block_type == "metadata" and page.get("page", 1) == 1:
+                    meta_text = block.get("text", "").strip()
+                    if meta_text:
+                        doc_metadata_lines.extend(
+                            l.strip() for l in meta_text.split("\n") if l.strip()
+                        )
+                    continue
+
+                if block_type in {"running_header", "running_footer",
+                                  "caption"}:
+                    continue
+
+                # Convert image blocks to placeholders at their position
+                if block_type == "image":
+                    pn = page.get("page", 0)
+                    # Look ahead for a caption block
+                    cap_text = ""
+                    blocks_list = page.get("blocks", [])
+                    cur_idx = blocks_list.index(block) if block in blocks_list else -1
+                    if cur_idx >= 0 and cur_idx + 1 < len(blocks_list):
+                        nxt = blocks_list[cur_idx + 1]
+                        if nxt.get("block_type") == "caption":
+                            cap_text = nxt.get("text", "").strip()
+                    placeholder = f"[Figure/diagram on page {pn}" + (f": {cap_text}" if cap_text else "") + "]"
+                    text_parts.append(placeholder)
                     continue
 
                 block_text = block.get("text", "").strip()
@@ -54,7 +95,15 @@ def generate_summary(text):
                     continue
 
                 structured_blocks.append(block)
-                text_parts.append(block_text)
+                # Mark headings with a sentinel so clean_text protects them
+                # from line-merging with the following content line.
+                if block_type == "heading":
+                    text_parts.append("\x01HEADING\x01" + block_text)
+                else:
+                    text_parts.append(block_text)
+
+        # Store for later use after classification
+        DOCUMENT_DATA["_page1_metadata"] = doc_metadata_lines
 
         # Flatten to string for clean_text / extract_formulas
         flat_text = "\n".join(text_parts)
@@ -73,8 +122,46 @@ def generate_summary(text):
             if line.strip()
         ]
 
+    # ------------------------------------------------------------------
+    # PHASE 3: Document classification
+    # Must run before cleaning so we still have the original page data.
+    # ------------------------------------------------------------------
+    pages_for_classification = text if isinstance(text, list) else []
+    if doc_type_override:
+        doc_classification = {
+            "primary": doc_type_override,
+            "confidence": 1.0,
+            "runner_up": "general",
+            "runner_up_confidence": 0.0,
+            "label": _TYPE_LABELS.get(doc_type_override, doc_type_override),
+        }
+    else:
+        doc_classification = classify_document(pages_for_classification)
+
+    doc_type = doc_classification["primary"]
+    strategy = get_strategy(doc_type)
+
+    # Store classification for the UI
+    DOCUMENT_DATA["doc_classification"] = doc_classification
+
+    print(f"Document type: {doc_classification['label']} "
+          f"(confidence={doc_classification['confidence']:.2f})")
+
+    # ------------------------------------------------------------------
+    # PHASE 2: Build structured IR from classified blocks
+    # ------------------------------------------------------------------
+    if isinstance(text, list):
+        ir_blocks = build_ir(text)
+        DOCUMENT_DATA["ir_blocks"] = ir_blocks
+    else:
+        ir_blocks = []
+        DOCUMENT_DATA["ir_blocks"] = []
+
     # Clean the document while preserving structural markers
     flat_text = clean_text(flat_text)
+
+    # Security: neutralize any prompt-injection patterns in document text
+    flat_text = sanitize_document_text(flat_text)
 
     if not flat_text:
         return "No text found in document."
@@ -83,48 +170,104 @@ def generate_summary(text):
     DOCUMENT_DATA["formulas"] = formulas
 
     # ------------------------------------------------------------------
-    # Rebuild block dicts from the cleaned text.
+    # Rebuild block dicts from the cleaned text, preserving layout
+    # classification where it exists.
     #
-    # Why not re-use structured_blocks directly?
-    # clean_text() merges wrapped PDF lines, strips noise, and collapses
-    # multi-line fragments into single strings.  After that transformation
-    # a cleaned line rarely matches an original raw block verbatim, so any
-    # raw→cleaned lookup by string equality silently falls back to a plain
-    # is_heading() guess — wrong for merged paragraphs.
+    # The problem with the old approach (reclassify every line from
+    # scratch using only text):
+    #   - classify_document_blocks() already used font size, bold ratio,
+    #     page position, and text heuristics to label each block. That
+    #     information is document-adaptive: it learned the body font size
+    #     for THIS document and used relative thresholds.
+    #   - Discarding that and rerunning text-only heuristics means every
+    #     document is treated with the same fixed rules, regardless of its
+    #     typography. A research paper and a slide deck get the same
+    #     treatment even though their formatting is completely different.
     #
-    # Better approach: re-classify every cleaned line from scratch using
-    # the same semantic detectors that already exist.  These operate on
-    # the text content alone and are independent of PDF layout metadata,
-    # which is no longer relevant after line-merging.
+    # New approach:
+    #   1. Build a lookup: normalised text → layout-assigned block_type,
+    #      from the structured_blocks that already passed through
+    #      classify_document_blocks().
+    #   2. For each cleaned line, query the lookup first.
+    #   3. If found, use the layout-assigned type (high confidence).
+    #   4. If not found (line was merged/split/synthesised by clean_text),
+    #      fall back to the same text-only heuristics as before.
     #
-    # Classification priority (mirrors classify_block_with_layout order):
-    #   1. formula          — is_formula() + formula_is_reliable()
-    #   2. pseudocode       — _looks_like_pseudocode_line()
-    #   3. heading          — is_heading()
-    #   4. list             — is_list_like() on the single line
-    #   5. problem          — looks_like_problem()
-    #   6. paragraph        — default
+    # This makes heading detection document-adaptive rather than relying
+    # purely on fixed text rules.
     # ------------------------------------------------------------------
+
+    # Build the layout lookup (normalised text → block_type).
+    # Normalise by collapsing whitespace and lowercasing so that
+    # minor OCR/merge differences don't prevent matching.
+    import re as _re
+    def _norm(s):
+        return _re.sub(r'\s+', ' ', s.strip().lower())
+
+    layout_lookup = {}
+    for block in structured_blocks:
+        bt = block.get("block_type")
+        if bt and bt not in {"running_header", "running_footer", "image", "other"}:
+            key = _norm(block.get("text", ""))
+            if key:
+                layout_lookup[key] = bt
+
     cleaned_blocks = []
     for line in flat_text.splitlines():
         line = line.strip()
         if not line:
             continue
 
+        # Sentinel injected for heading blocks before clean_text
+        if line.startswith("\x01HEADING\x01"):
+            heading_text = line[len("\x01HEADING\x01"):]
+            if heading_text:
+                cleaned_blocks.append({"text": heading_text, "block_type": "heading"})
+            continue
+
+        line_key = _norm(line)
+
+        # --- Priority 1: always detect formulas and pseudocode via text,
+        #     regardless of layout — they have reliable structural signals.
         if is_formula(line) and formula_is_reliable(line):
             bt = "formula"
+
         elif _looks_like_pseudocode_line(line):
             bt = "pseudocode"
-        elif is_heading(line):
+
+        # --- Priority 2: use the layout-assigned type when available.
+        #     This is the document-adaptive signal: it reflects the actual
+        #     typography of THIS document (font size relative to body,
+        #     bold ratio, page position) rather than fixed thresholds.
+        elif line_key in layout_lookup:
+            layout_bt = layout_lookup[line_key]
+            # Sanity-check: layout said "heading" but text looks like a
+            # formula or pseudocode — the text signal wins for safety.
+            if layout_bt == "heading" and (is_formula(line) or _looks_like_pseudocode_line(line)):
+                bt = "formula" if is_formula(line) else "pseudocode"
+            else:
+                bt = layout_bt
+
+        # --- Priority 3: text-only fallback for lines not in the lookup
+        #     (merged lines, synthesised lines, string-path documents).
+        elif (
+            is_heading(line)
+            and not is_formula(line)
+            and not looks_like_problem(line)
+            and not _looks_like_pseudocode_line(line)
+        ):
             bt = "heading"
+
         elif looks_like_problem(line):
             bt = "problem"
+
         elif re.match(r'^[-•*]\s+', line) or re.match(r'^\(?\d+[\).]\s+', line):
-            # Explicitly bulleted or numbered line → list item
             bt = "list"
+
         elif _is_table_data_row(line):
-            # Table data row — skip entirely, don't send to sections
+            # Table data row — skip
             continue
+
         else:
             bt = "paragraph"
 
@@ -135,10 +278,15 @@ def generate_summary(text):
     # becomes content lines.
     sections = split_into_sections(cleaned_blocks)
 
-    # Merge tiny orphan sections into the previous one
+    # Merge tiny orphan sections into the previous one.
+    # Use word count rather than raw line count: a one-line section that
+    # contains a genuine heading + a short definition sentence still has
+    # enough content to stand alone.  Merge only when the body is truly
+    # empty or has fewer than 8 words of actual content.
     merged = []
     for heading, lines in sections:
-        if merged and len(lines) < 3:
+        body_words = sum(len(l.split()) for l in lines)
+        if merged and body_words < 8:
             merged[-1][1].extend(lines)
         else:
             merged.append([heading, lines])
@@ -185,20 +333,33 @@ def generate_summary(text):
 # to the formulas themselves.
     # =====================================
     # Build QA chunks from sections
+    # Use IR-aware chunker when IR is available; fall back to text chunker.
     # =====================================
 
-    qa_chunks = []
+    if ir_blocks:
+        ir_chunks = chunk_ir(ir_blocks, max_chars=2000)
+        qa_chunks = chunks_to_qa_strings(ir_chunks)
+        DOCUMENT_DATA["ir_chunks"] = ir_chunks
+    else:
+        DOCUMENT_DATA["ir_chunks"] = []
+        qa_chunks = []
 
+    # Also add section-level chunks for heading-overlap boost in QA
     for heading, lines in sections:
-
         content = "\n".join(lines)
-
         sub_chunks = create_chunks(content, chunk_size=500)
-
         for chunk in sub_chunks:
-            qa_chunks.append(
-                f"{heading}\n\n{chunk}"
-            )
+            qa_chunks.append(f"{heading}\n\n{chunk}")
+
+    # Deduplicate QA chunks
+    _seen_chunks = set()
+    deduped_qa_chunks = []
+    for c in qa_chunks:
+        key = c[:200].lower()
+        if key not in _seen_chunks:
+            _seen_chunks.add(key)
+            deduped_qa_chunks.append(c)
+    qa_chunks = deduped_qa_chunks
 
     DOCUMENT_DATA["chunks"] = qa_chunks
 
@@ -219,6 +380,7 @@ def generate_summary(text):
 
     print(f"Detected Sections: {len(sections)}")
 
+    uncertainty_log = UncertaintyLog()
     section_notes = []  # list of (heading, body) — rendered after hierarchy is built
     for i, (heading, lines) in enumerate(sections):
 
@@ -226,15 +388,75 @@ def generate_summary(text):
 
         try:
             # --------------------------------------------------
-            # PRIMARY PATH: generate_topic_explanation
+            # PRIMARY PATH A: Gemini abstractive summarization
+            # (when API is available and section has enough content)
             # --------------------------------------------------
-            # Pass ALL lines for this section (formulas, pseudocode,
-            # and prose) — generate_topic_explanation separates them
-            # internally and formats each appropriately.
-            body = generate_topic_explanation(heading, lines)
+            section_text = "\n".join(lines)
+            word_count_section = len(section_text.split())
+            llm_body = None
 
-            # Safety check: if the explanation came back empty or
-            # suspiciously short, fall through to the DistilBART path.
+            # ── Renderer pass: extract block types from IR for this section ──
+            # Build parallel block_types and page_nums lists for the lines.
+            # When IR is available use it; otherwise default to "paragraph".
+            _btypes: list[str] = []
+            _pages:  list[int] = []
+            if ir_blocks:
+                # Build a lookup: text → (block_type, page) from IR
+                _ir_lookup = {
+                    blk.get("text","").strip(): (blk.get("type","paragraph"), blk.get("page",0))
+                    for blk in ir_blocks
+                }
+                for ln in lines:
+                    bt, pg = _ir_lookup.get(ln.strip(), ("paragraph", 0))
+                    _btypes.append(bt)
+                    _pages.append(pg)
+            else:
+                _btypes = ["paragraph"] * len(lines)
+                _pages  = [0] * len(lines)
+
+            structured_parts, prose_lines = render_section_blocks(
+                lines, _btypes, _pages, uncertainty_log
+            )
+            # Apply bullet splitting to prose lines for all doc types
+            prose_lines = split_bullets(prose_lines)
+
+            # Structure-preserving path: render bullets verbatim, no sub-headers.
+            # Gated by STUDYMIND_RULE_PRESERVE_STRUCTURE flag.
+            if strategy.preserve_structure and _cfg.RULE_PRESERVE_STRUCTURE:
+                preserved = format_preserved_section(prose_lines)
+                structured_str = "\n\n".join(structured_parts)
+                body = "\n\n".join(p for p in [structured_str, preserved] if p.strip())
+                if not body or len(body.split()) < 3:
+                    raise ValueError("Empty preserved section")
+            else:
+                if llm_available() and word_count_section >= 30:
+                    h_path: list[str] = []
+                    if ir_blocks:
+                        for blk in ir_blocks:
+                            if blk.get("type") == "heading" and blk.get("text","").strip() == heading:
+                                h_path = blk.get("heading_path", [])
+                                break
+                    llm_body = summarize_section(
+                        heading=heading,
+                        heading_path=h_path,
+                        section_text="\n".join(prose_lines),
+                        doc_type=doc_type,
+                        strategy_rules=strategy.global_rules,
+                        detail_guidance=strategy.detail_guidance,
+                    )
+
+                if llm_body and len(llm_body.split()) >= 15:
+                    prose_body = llm_body
+                else:
+                    prose_body = generate_topic_explanation(
+                        heading, prose_lines,
+                        show_per_section_revision=strategy.show_revision,
+                    )
+                # Prepend structured renders (code, equations, tables, images)
+                structured_str = "\n\n".join(structured_parts)
+                body = "\n\n".join(p for p in [structured_str, prose_body] if p.strip())
+
+            # Safety check: if still empty, fall through to DistilBART
             if not body or len(body.split()) < 10:
                 raise ValueError("Explanation too short — using fallback")
 
@@ -292,14 +514,28 @@ def generate_summary(text):
             body = strip_heading_echo(heading, body)
 
         if body and body.strip():
-            section_notes.append((heading, body))
+            # Apply strategy filter: suppress sections not relevant to doc type
+            if strategy.should_emit_section(heading, lines):
+                section_notes.append((heading, body))
 
     if not section_notes:
         return "Unable to generate summary."
 
+    # Prepend resume Details section from page-1 metadata (name, email, links)
+    if (
+        _cfg.RULE_RESUME_DETAILS_SECTION
+        and strategy.preserve_structure
+        and DOCUMENT_DATA.get("_page1_metadata")
+    ):
+        details_body = "\n".join(DOCUMENT_DATA["_page1_metadata"])
+        section_notes.insert(0, ("Details", details_body))
+
     # Store raw section lines for Quick Revision / Key Takeaways so those
     # functions work from source content rather than re-parsing rendered markdown.
     DOCUMENT_DATA["section_lines"] = sections  # list of (heading, [raw_lines])
+
+    # Apply strategy post-processing (dedup, etc.)
+    section_notes = strategy.post_process_notes(section_notes)
 
     parent_of = build_hierarchy(section_notes)
     rendered = []
@@ -307,25 +543,40 @@ def generate_summary(text):
         level = "###" if parent_of.get(heading) else "##"
         rendered.append(f"{level} {heading}\n\n{body}")
 
-    final_notes = "# Study Notes\n\n" + "\n\n---\n\n".join(rendered)
+    # Use strategy heading title instead of hardcoded "# Study Notes"
+    doc_title = strategy.heading_title
+
+    final_notes = f"# {doc_title}\n\n" + "\n\n---\n\n".join(rendered)
 
     # =====================================
     # DOCUMENT-LEVEL QUICK REVISION + TAKEAWAYS
+    # (only when the strategy calls for them)
     # =====================================
-    quick_revision = generate_quick_revision(section_notes, formulas)
-    key_takeaways = generate_key_takeaways(section_notes)
+    if strategy.show_revision:
+        quick_revision = generate_quick_revision(section_notes, formulas)
+        if quick_revision:
+            final_notes += "\n\n---\n\n" + quick_revision
 
-    if quick_revision:
-        final_notes += "\n\n---\n\n" + quick_revision
-    if key_takeaways:
-        final_notes += "\n\n" + key_takeaways
+    if strategy.show_key_takeaways and _cfg.RULE_STRATEGY_TAKEAWAYS:
+        key_takeaways = generate_key_takeaways(section_notes)
+        if key_takeaways:
+            final_notes += "\n\n" + key_takeaways
 
     # =====================================
-    # BASIC CONTENT PRESERVATION VALIDATION
+    # PHASE 6: QUALITY VALIDATION
     # =====================================
+    validation = validate_summary(final_notes, ir_blocks, formulas)
+    DOCUMENT_DATA["validation"] = validation
 
+    if not validation.passed:
+        final_notes += validation.warning_note()
+
+    # Append named uncertainty log (page, type, snippet) once at document end
+    if uncertainty_log:
+        final_notes += "\n\n" + uncertainty_log.render()
+
+    # Basic formula count check (legacy, kept for console logging)
     input_formula_count = len(formulas)
-
     output_formula_count = sum(
         1
         for line in final_notes.splitlines()
@@ -348,8 +599,5 @@ def generate_summary(text):
     return final_notes
 
 
-# FIX #12 / #17 (review round 2), extended in review round 3 (item #9):
-# group formulas by category instead of a flat undifferentiated list.
-# "Decision Trees / Information Theory" added alongside the original
-# statistics categories so entropy/information-gain/gini formulas get a
-# home instead of falling into "Other".
+# Formula display: group formulas by structural category (central tendency,
+# dispersion, information measures, etc.) instead of a flat list.

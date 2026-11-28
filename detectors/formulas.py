@@ -1,36 +1,57 @@
 import re
 from collections import OrderedDict
 
+# ---------------------------------------------------------------------------
+# Formula term groups — SUBJECT-NEUTRAL, STRUCTURE-BASED.
+#
+# The purpose of this list is to prevent OCR junk from being classified as
+# formulas by anchoring detection to plausible mathematical quantity names.
+# Every entry here represents a generic mathematical/statistical concept
+# that could appear in ANY quantitative discipline, not a subject-specific
+# one. Terms are matched against the left-hand side of an assignment.
+#
+# DESIGN RULE: add a term only if it is a generic mathematical or
+# statistical construct that could appear in documents from any field
+# (physics, biology, economics, computer science, engineering…).
+# Never add terms from a specific subject domain.
+# ---------------------------------------------------------------------------
+
 _FORMULA_TERM_GROUPS = [
-    ("information gain", ["information gain", "info gain", "gain ratio"]),
-    ("gain ratio", ["gain ratio"]),
-    ("split info", ["split info", "splitinfo"]),
-    ("gini index", ["gini index", "gini"]),
-    ("entropy", ["entropy"]),
-    ("iqr", ["iqr", "interquartile range", "inter quartile range"]),
-    ("z-score", ["z-score", "z score"]),
+    # Generic statistical measures (appear in every quantitative field)
+    ("mean",               ["mean", "average"]),
+    ("median",             ["median"]),
+    ("mode",               ["mode"]),
+    ("variance",           ["variance"]),
     ("standard deviation", ["standard deviation", "std dev", "std"]),
-    ("upper quartile", ["upper quartile"]),
-    ("lower quartile", ["lower quartile"]),
-    ("percentile", ["percentile"]),
-    ("quartile", ["quartile"]),
-    ("variance", ["variance"]),
-    ("range", ["range"]),
-    ("mean", ["mean"]),
-    ("median", ["median"]),
-    ("mode", ["mode"]),
-    ("correlation", ["correlation"]),
-    ("covariance", ["covariance"]),
-    ("gain", ["gain"]),
-    ("sd", ["sd"]),
+    ("range",              ["range"]),
+    ("iqr",                ["iqr", "interquartile range", "inter quartile range"]),
+    ("percentile",         ["percentile"]),
+    ("quartile",           ["quartile", "upper quartile", "lower quartile"]),
+    ("z-score",            ["z-score", "z score"]),
+    ("correlation",        ["correlation"]),
+    ("covariance",         ["covariance"]),
+    ("sd",                 ["sd"]),
+    # Generic information-theoretic measures (cross-domain: physics,
+    # communications, ML, biology, finance — all use these concepts)
+    ("entropy",            ["entropy"]),
+    ("gain",               ["gain"]),
+    # Generic mathematical / algorithmic measures
+    ("error",              ["error", "loss"]),
+    ("probability",        ["probability", "prob"]),
+    ("accuracy",           ["accuracy"]),
+    ("precision",          ["precision"]),
+    ("recall",             ["recall"]),
+    ("f1",                 ["f1", "f-measure"]),
+    ("cost",               ["cost"]),
+    ("score",              ["score"]),
 ]
+
 _KNOWN_FORMULA_TERMS = [alias for _, aliases in _FORMULA_TERM_GROUPS for alias in aliases]
 
-# Terms short/generic enough ("gain", "sd") that plain substring matching
-# would false-positive inside unrelated words ("again", "sdk"). For these,
-# require a word boundary; longer, more specific terms keep cheap substring
-# matching since collisions are effectively impossible.
-_WORD_BOUNDARY_TERMS = {"gain", "sd", "mode"}
+# Terms short/generic enough ("gain", "sd", "mode") that plain substring
+# matching would false-positive inside unrelated words ("again", "sdk",
+# "model"). Require a word boundary for these.
+_WORD_BOUNDARY_TERMS = {"gain", "sd", "mode", "cost", "score", "loss", "range", "prob"}
 
 
 def _term_matches(term, text):
@@ -45,19 +66,34 @@ _INSTRUCTIONAL_WORDS = {
     "solve", "compute",
 }
 
-# Function-style formula notation is normal for these terms (e.g.
-# "Entropy(D) = ...", "Gain(D, A) = ..."), unlike a stray code/constructor
-# call ("Binarizer(35)"). Whitelist the function name so it isn't rejected
-# by the code-call check below.
-_KNOWN_FORMULA_FUNCTIONS = {"entropy", "gain", "gainratio", "gini", "informationgain", "splitinfo", "info"}
-
-
+# Generic function-style formula notation: any identifier followed by
+# parenthesized arguments that contains an "=" assignment.
+# Examples from any field: Entropy(S) = ..., Loss(y, ŷ) = ...,
+# Prob(X) = ..., F(x, y) = ...
+# The rule: if the function name is short (≤ 15 chars, all letters) AND
+# the whole line passes is_formula(), allow it.
+# No subject-specific whitelist of function names.
 def _is_known_function_call(line):
+    """
+    Return True if the line looks like a legitimate formula expressed in
+    function-call notation (e.g. F(x) = expression).
+
+    Subject-neutral: accepts any short alphabetic function name, not a
+    domain-specific whitelist.
+    """
     m = _CODE_CALL_RE.search(line)
     if not m:
         return False
-    fname = re.sub(r'[^a-z]', '', m.group(1).lower())
-    return fname in _KNOWN_FORMULA_FUNCTIONS
+    fname = m.group(1)
+    # Accept if function name is short, alphabetic (possibly with
+    # underscores), and the args are variable-like (letters/commas/spaces).
+    if not re.fullmatch(r'[A-Za-z_]{1,20}', fname):
+        return False
+    args = m.group(2)
+    # Reject if args look like numeric literals (constructor call, not formula)
+    if re.fullmatch(r'[\d\s,.]+', args):
+        return False
+    return True
 
 
 def _has_letters(s):
@@ -82,7 +118,7 @@ def is_formula(line):
 
     # Code / constructor-call patterns: "Binarizer(35)", "sqrt(51.88)",
     # "LabelBinarizer()" are worked-example code, never a math formula —
-    # unless the function name is itself a known formula (Entropy(D)).
+    # unless the function name passes the generic formula-notation check.
     if _CODE_CALL_RE.search(line) and not _is_known_function_call(line):
         return False
 
@@ -249,17 +285,40 @@ def formula_is_reliable(formula: str) -> bool:
     return True
 
 
-# FIX #14 (review round 2): slide boilerplate that carries no study
-# content and shouldn't survive into notes.
+# ---------------------------------------------------------------------------
+# Formula categories — SUBJECT-NEUTRAL, STRUCTURE-BASED.
+#
+# Categories are based on the mathematical role of the quantity, not the
+# subject domain. A formula from any field will fall into one of these
+# structural categories.
+#
+# DESIGN RULE: category names describe mathematical structure, never a
+# subject domain. "Central Tendency" describes a mathematical property;
+# a subject name describes what a document is about.
+# ---------------------------------------------------------------------------
 
 _FORMULA_CATEGORIES = [
-    ("Decision Trees / Information Theory",
-     ["entropy", "information gain", "gain ratio", "split info", "gini", "gain"]),
-    ("Central Tendency", ["mean", "median", "mode"]),
-    ("Dispersion", ["variance", "std dev", "standard deviation", "range",
-                     "iqr", "quartile", "sd"]),
-    ("Relationships", ["correlation", "covariance"]),
-    ("Scaling & Standardization", ["z-score", "z score"]),
+    # Generic information / entropy measures (appear in physics,
+    # communications, ML, biology, finance, and many other fields)
+    ("Information & Uncertainty Measures",
+     ["entropy", "information", "gain", "uncertainty", "surprise"]),
+    # Measures of central tendency — any quantitative field
+    ("Central Tendency",
+     ["mean", "median", "mode", "average"]),
+    # Measures of spread / dispersion — any quantitative field
+    ("Dispersion & Spread",
+     ["variance", "std dev", "standard deviation", "range",
+      "iqr", "quartile", "sd", "spread", "deviation"]),
+    # Association / relationship measures
+    ("Relationships & Association",
+     ["correlation", "covariance"]),
+    # Normalisation / standardisation
+    ("Normalisation & Scaling",
+     ["z-score", "z score", "normaliz", "standardiz", "scaling"]),
+    # Error / loss / performance metrics
+    ("Performance Metrics",
+     ["error", "loss", "accuracy", "precision", "recall", "f1", "score",
+      "cost", "objective", "metric"]),
 ]
 
 

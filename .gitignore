@@ -14,3 +14,9 @@ _do_refactor.py
 _test_p0.py
 _verify.py
 diag_headings.py
+
+diag_gemini_out.txt
+
+*.diag.txt
+
+.env.txt

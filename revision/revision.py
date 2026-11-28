@@ -62,6 +62,12 @@ def generate_quick_revision(section_notes, all_formulas):
             wc = len(s_clean.split())
             if wc < 6 or wc > 50:
                 continue
+            # Complete-sentence check: starts capital/digit
+            if not s_clean or not (s_clean[0].isupper() or s_clean[0].isdigit()):
+                continue
+            # Fragment-pair guard: "short label: sentence" is not a takeaway
+            if re.match(r'^[^:]{1,25}:\s', s_clean):
+                continue
             key = re.sub(r'\s+', ' ', s_clean[:60].lower())
             if key in seen_keys:
                 continue
@@ -71,10 +77,16 @@ def generate_quick_revision(section_notes, all_formulas):
 
     out = ["## Quick Revision\n"]
 
-    if revision_items:
+    # Cap at 8 items; skip the whole section if fewer than 3 remain
+    revision_items = revision_items[:8]
+    if len(revision_items) >= 3:
         out.extend(revision_items)
+    elif revision_items:
+        # Too few items — still show them but no Revision header
+        out = []  # discard header
+        return ""  # skip the section entirely
     else:
-        out.append("*(See section notes above for key definitions and concepts.)*")
+        return ""  # nothing to show
 
     if all_formulas:
         out.append("\n**Important Formulas**\n")

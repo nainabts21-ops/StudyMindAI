@@ -1,5 +1,12 @@
 import fitz  # PyMuPDF
 from collections import Counter
+import os
+import logging
+
+logger = logging.getLogger(__name__)
+
+# Maximum PDF file size to process (20 MB)
+MAX_PDF_SIZE_BYTES = 20 * 1024 * 1024
 
 def extract_document(pdf_path):
     """
@@ -14,13 +21,35 @@ def extract_document(pdf_path):
 
     Keeps the existing page -> blocks structure so the
     downstream classifier and summarizer continue working.
+
+    Raises:
+        ValueError  — encrypted, corrupted, or oversized PDF
+        RuntimeError — unexpected extraction error
     """
+
+    # Size guard
+    file_size = os.path.getsize(pdf_path)
+    if file_size > MAX_PDF_SIZE_BYTES:
+        raise ValueError(
+            f"PDF is too large ({file_size / 1024 / 1024:.1f} MB). "
+            f"Maximum supported size is {MAX_PDF_SIZE_BYTES / 1024 / 1024:.0f} MB."
+        )
 
     import fitz
 
     pages = []
 
-    doc = fitz.open(pdf_path)
+    try:
+        doc = fitz.open(pdf_path)
+    except Exception as e:
+        raise ValueError(f"Could not open PDF — it may be corrupted or in an unsupported format.") from e
+
+    # Encrypted PDF guard
+    if doc.is_encrypted:
+        doc.close()
+        raise ValueError(
+            "This PDF is password-protected. Please provide an unlocked version."
+        )
 
     try:
         for page_number, page in enumerate(doc, start=1):
@@ -81,9 +110,9 @@ def extract_document(pdf_path):
                             if flags & 16:
                                 bold_count += 1
 
-                        line_text = "".join(line_text_parts).strip()
+                        line_text = "".join(line_text_parts).rstrip()
 
-                        if line_text:
+                        if line_text.strip():
                             lines.append(line_text)
 
                     text = "\n".join(lines).strip()

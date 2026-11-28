@@ -79,8 +79,8 @@ def remove_known_formula_lines(lines, known_formulas):
 # TABLE / DIAGRAM / EXAMPLE-RUN NOISE COLLAPSING
 # =====================================
 # Review items #1, #3, #7, #10, #11, #12: leaked dataset table rows
-# ("Yes Single 125K No"), decision-tree diagram OCR labels ("Refund",
-# "MarSt", "TaxInc", bare "Yes"/"No"/numbers), and runs of bare "Example
+# (e.g. "Yes Single 125K No"), diagram OCR labels (category words,
+# bare "Yes"/"No"/numbers), and runs of bare "Example
 # N" markers were surviving into the notes verbatim, row by row / label
 # by label. These get collapsed into a single descriptive line *before*
 # heading detection and line-merging ever see them, so downstream code
@@ -136,7 +136,7 @@ def _looks_like_column_header(line):
 
 
 def _is_full_data_row(line, ncols):
-    """A complete table row on one line ('Amitabh Bacchan Action Yes')
+    """A complete table row on one line (e.g. 'Alice Engineer 95000 Yes')
     rather than one OCR fragment per line — same leaked-table problem,
     different PDF extraction layout. Matched by column count agreeing
     with a preceding header and ending in a Yes/No/class-style value."""

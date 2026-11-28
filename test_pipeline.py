@@ -8,11 +8,13 @@ warnings.filterwarnings("ignore")
 os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"
 sys.stdout.reconfigure(encoding="utf-8")
 
-from utils import (
-    extract_document, classify_document_blocks, generate_summary,
-    is_formula, is_heading, _looks_like_pseudocode_line,
-    DOCUMENT_DATA,
-)
+from extraction.pdf_extractor import extract_document
+from extraction.layout import classify_document_blocks
+from pipeline import generate_summary
+from detectors.formulas import is_formula
+from detectors.headings import is_heading
+from detectors.pseudocode import _looks_like_pseudocode_line
+from state.document_state import DOCUMENT_DATA
 
 # ── pick the richest available PDF ──────────────────────────────────────────
 import glob

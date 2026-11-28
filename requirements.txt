@@ -4,5 +4,6 @@ sentence-transformers
 scikit-learn
 torch
 transformers
+google-genai==3.6.1
 google-generativeai
 python-dotenv

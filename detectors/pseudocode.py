@@ -13,7 +13,7 @@ def _looks_like_pseudocode_line(line):
         return False
     if ll.startswith(_PSEUDOCODE_STARTS):
         return True
-    # function-style header like "Hunt(D):"
+    # function-style algorithm header: e.g. "Build(D):", "Train(X, y):", "Sort(arr):"
     if re.match(r'^[A-Za-z_]+\([A-Za-z, ]*\)\s*:?$', line.strip()):
         return True
     return False
