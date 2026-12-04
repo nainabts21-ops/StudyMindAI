@@ -72,7 +72,7 @@ def generate_quick_revision(section_notes, all_formulas):
             if key in seen_keys:
                 continue
             seen_keys.add(key)
-            revision_items.append(f"- **{heading}**: {s_clean}.")
+            revision_items.append(f"- **{heading}**: {s_clean}" + ("." if s_clean and s_clean[-1] not in ".!?:," else ""))
             added += 1
 
     out = ["## Quick Revision\n"]
@@ -150,12 +150,34 @@ def generate_key_takeaways(section_notes):
 
         if best:
             best_clean = best.strip().rstrip(".")
+            wc = len(best_clean.split())
+            # Complete-sentence check: starts capital/digit, ends with punctuation
+            starts_ok = bool(best_clean) and (best_clean[0].isupper() or best_clean[0].isdigit())
+            ends_ok = best_clean.rstrip()[-1:] in (".", "!", "?") if best_clean else False
+            # Fragment-pair guard: "short label: sentence" is not a takeaway
+            is_fragment_pair = bool(re.match(r'^[^:]{1,25}:\s', best_clean))
+            if not (6 <= wc <= 60 and starts_ok and not is_fragment_pair):
+                best = None
+
+        if best is None:
+            for s in sentences:
+                if 6 <= len(s.split()) <= 60:
+                    s_clean = s.strip()
+                    if s_clean and (s_clean[0].isupper() or s_clean[0].isdigit()) \
+                       and not re.match(r'^[^:]{1,25}:\s', s_clean):
+                        best = s
+                        break
+
+        if best:
+            best_clean = best.strip().rstrip(".")
             key = re.sub(r'\s+', ' ', best_clean[:60].lower())
             if key not in seen_keys:
                 seen_keys.add(key)
-                takeaways.append(f"- {best_clean}.")
+                takeaways.append("- " + best_clean + ("." if best_clean and best_clean[-1] not in ".!?:," else ""))
 
-    if not takeaways:
+    # Cap at 8 items; skip the whole section if fewer than 3 remain
+    takeaways = takeaways[:8]
+    if len(takeaways) < 3:
         return ""
 
     out = ["## Key Takeaways\n"]

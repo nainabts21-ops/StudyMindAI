@@ -67,6 +67,23 @@ SUBJECT_TERMS = [
     # Biology / chemistry (future-proofing)
     "dna sequence",
     "protein folding",
+    # Banking / finance domain (from a report-type test document)
+    "concept drift",
+    "credit risk",
+    "retraining window",
+    # Underwater sensor networks (from a paper-type test document)
+    "underwater sensor",
+    "auv-aided",
+    "cross-layer mobile data gathering",
+    # Generic ML subject vocabulary (must not trigger rules)
+    "supervised learning",
+    "ensemble learning",
+    "random forest",
+    "neural network",
+    "deep learning",
+    "training set",
+    "test set",
+    "overfitting",
 ]
 
 # ---------------------------------------------------------------------------

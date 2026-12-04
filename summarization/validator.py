@@ -143,11 +143,12 @@ def _check_duplicate_bullets(result: ValidationResult, summary: str):
     dupes = []
     for b in bullets:
         key = re.sub(r'\s+', ' ', b[:80].lower())
-        if key in seen:
-            dupes.append(key[:40])
+        if key in seen and key not in {d[:len(key)] for d in dupes}:
+            dupes.append(b[:60])  # name the duplicate item
         seen.add(key)
     if len(dupes) >= 2:
-        result.add_issue(f"Duplicate bullets detected ({len(dupes)} duplicates)")
+        named = "; ".join(f'"{d}"' for d in dupes[:5])
+        result.add_issue(f"Duplicate bullets: {named}")
 
 
 def _check_key_numbers(result: ValidationResult, summary: str, ir_blocks: list[dict]):

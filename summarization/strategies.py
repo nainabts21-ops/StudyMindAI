@@ -31,6 +31,7 @@ class Strategy:
         show_key_takeaways: bool = False,
         min_section_words: int = 20,
         preserve_structure: bool = False,  # True = keep bullets/fields verbatim, no sub-headers
+        outline_mode: bool = False,        # True = verbatim bullets, no ranking/selection/BART
         detail_guidance: str = "",
         global_rules: Optional[List[str]] = None,
     ):
@@ -41,6 +42,7 @@ class Strategy:
         self.show_key_takeaways = show_key_takeaways
         self.min_section_words = min_section_words
         self.preserve_structure = preserve_structure
+        self.outline_mode = outline_mode
         self.detail_guidance = detail_guidance
         self.global_rules = global_rules or []
 
@@ -175,9 +177,10 @@ register(Strategy(
     doc_type="lecture_notes",
     heading_title="Study Notes",
     section_plan=[],           # Follow the document's own headings
-    show_revision=True,
+    show_revision=True,        # suppressed at runtime when outline_mode=True
     show_key_takeaways=True,
     min_section_words=20,
+    outline_mode=True,
     global_rules=[
         "Keep unrelated topics in separate sections.",
         "Preserve derivations, definitions, matrices, and notation.",
@@ -201,6 +204,7 @@ register(Strategy(
     show_revision=False,
     show_key_takeaways=False,
     min_section_words=5,
+    outline_mode=True,
     global_rules=[
         "Keep references separate from topic content.",
         "Do not add lecture content or explanations.",
@@ -290,8 +294,9 @@ register(Strategy(
     heading_title="Presentation Summary",
     section_plan=[],           # Follow slide titles as sections
     show_revision=False,
-    show_key_takeaways=True,
+    show_key_takeaways=False,  # outline mode: no takeaways
     min_section_words=5,
+    outline_mode=True,
     global_rules=[
         "Each slide or section is its own block.",
         "Keep speaker notes if present.",

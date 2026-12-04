@@ -47,6 +47,8 @@ RULE_LABEL_GATING       = _flag("STUDYMIND_RULE_LABEL_GATING")       # structura
 RULE_STRIP_STRAY_DOT    = _flag("STUDYMIND_RULE_STRIP_STRAY_DOT")    # remove stray trailing dot
 RULE_SLIDE_DETECT       = _flag("STUDYMIND_RULE_SLIDE_DETECT")       # slide deck layout detection
 RULE_MATH_UNICODE_NORM  = _flag("STUDYMIND_RULE_MATH_UNICODE_NORM")  # math alphanumeric -> ASCII
+RULE_LEAD_IN_PLACEHOLDER = _flag("STUDYMIND_RULE_LEAD_IN_PLACEHOLDER")  # placeholder when lead-in has no equation
+RULE_REFERENCE_ROUTING  = _flag("STUDYMIND_RULE_REFERENCE_ROUTING")    # reference blocks get own References heading
 
 # Resume-specific rendering rules
 RULE_RESUME_DETAILS_SECTION = _flag("STUDYMIND_RULE_RESUME_DETAILS_SECTION")  # keep metadata as Details
@@ -70,3 +72,10 @@ RULE_TABLE_RENDER        = _flag("STUDYMIND_RULE_TABLE_RENDER")       # tables a
 RULE_IMAGE_PLACEHOLDER   = _flag("STUDYMIND_RULE_IMAGE_PLACEHOLDER")  # image → visible placeholder
 RULE_UNCERTAINTY_LOG     = _flag("STUDYMIND_RULE_UNCERTAINTY_LOG")    # named uncertain-items list
 RULE_BULLET_SPLIT        = _flag("STUDYMIND_RULE_BULLET_SPLIT")       # split multi-bullet lines
+
+# Local summarization (DistilBART) rules — only active when LLM_PROVIDER=local
+RULE_LOCAL_NUMBER_CHECK  = _flag("STUDYMIND_RULE_LOCAL_NUMBER_CHECK")  # reject summary that alters/adds numbers
+RULE_LOCAL_VERBATIM_CHECK = _flag("STUDYMIND_RULE_LOCAL_VERBATIM_CHECK") # reject verbatim-copy summaries
+RULE_LOCAL_REPETITION    = _flag("STUDYMIND_RULE_LOCAL_REPETITION")    # no_repeat_ngram_size=3 in DistilBART
+RULE_GEOMETRY_JOIN       = _flag("STUDYMIND_RULE_GEOMETRY_JOIN")        # join wrapped continuation blocks by geometry
+RULE_OUTLINE_MODE        = _flag("STUDYMIND_RULE_OUTLINE_MODE")         # slide/lecture: verbatim bullets, no selection

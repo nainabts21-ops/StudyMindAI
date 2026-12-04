@@ -101,6 +101,10 @@ def generate_summary(text, doc_type_override: str = None):
                     text_parts.append("\x01HEADING\x01" + block_text)
                 else:
                     text_parts.append(block_text)
+                # Block-boundary sentinel: prevents clean_text from joining
+                # the last line of this block with the first line of the next.
+                # It is stripped by clean_text and never appears in output.
+                text_parts.append("\x01BLOCK\x01")
 
         # Store for later use after classification
         DOCUMENT_DATA["_page1_metadata"] = doc_metadata_lines
@@ -149,7 +153,15 @@ def generate_summary(text, doc_type_override: str = None):
 
     # ------------------------------------------------------------------
     # PHASE 2: Build structured IR from classified blocks
+    # Apply geometry join to each page BEFORE build_ir so the IR and
+    # all section-splitting paths receive joined (un-truncated) blocks.
+    # Do not join across pages.
     # ------------------------------------------------------------------
+    if isinstance(text, list) and _cfg.RULE_GEOMETRY_JOIN:
+        from extraction.block_join import join_continuation_blocks
+        text = [dict(p, blocks=join_continuation_blocks(p.get("blocks", [])))
+                for p in text]
+
     if isinstance(text, list):
         ir_blocks = build_ir(text)
         DOCUMENT_DATA["ir_blocks"] = ir_blocks
@@ -273,31 +285,85 @@ def generate_summary(text, doc_type_override: str = None):
 
         cleaned_blocks.append({"text": line, "block_type": bt})
 
-    # split_into_sections expects a list of block dicts with "text" and
-    # "block_type" keys.  Headings start new sections; everything else
-    # becomes content lines.
-    sections = split_into_sections(cleaned_blocks)
+    # Slide deck: build page-based sections BEFORE the IR path so slide
+    # decks never go through ir_to_sections (which creates one section per
+    # heading block, producing dozens of duplicate-title sections).
+    _used_slide_path = False
+    _is_slide_deck = False
+    if _cfg.RULE_SLIDE_DETECT and pages_for_classification:
+        from summarization.content_guards import looks_like_slide_deck, slide_title_line
+        if looks_like_slide_deck(pages_for_classification):
+            _is_slide_deck = True
+            slide_sections = []
+            seen_slide_titles: dict[str, list] = {}
+            for page in pages_for_classification:
+                title = slide_title_line([], page.get("blocks", []))
+                page_lines = []
+                for block in page.get("blocks", []):
+                    bt = block.get("block_type", "")
+                    if bt in {"running_header", "running_footer", "metadata", "caption"}:
+                        continue
+                    if bt == "image":
+                        pn = page.get("page", 0)
+                        page_lines.append(f"[Figure/diagram on page {pn}]")
+                        continue
+                    text = block.get("text", "").strip()
+                    if not text or (title and text == title):
+                        continue
+                    for ln in text.split("\n"):
+                        ln = ln.strip()
+                        if ln:
+                            page_lines.append(sanitize_document_text(ln))
+                if page_lines:
+                    slide_heading = title or f"Slide {page.get('page', '?')}"
+                    # Merge consecutive pages with the same slide title
+                    if slide_heading in seen_slide_titles:
+                        seen_slide_titles[slide_heading].extend(page_lines)
+                    else:
+                        seen_slide_titles[slide_heading] = page_lines
+                        slide_sections.append((slide_heading, seen_slide_titles[slide_heading]))
+            if slide_sections:
+                sections = slide_sections
+                _used_slide_path = True
 
-    # Merge tiny orphan sections into the previous one.
-    # Use word count rather than raw line count: a one-line section that
-    # contains a genuine heading + a short definition sentence still has
-    # enough content to stand alone.  Merge only when the body is truly
-    # empty or has fewer than 8 words of actual content.
-    merged = []
-    for heading, lines in sections:
-        body_words = sum(len(l.split()) for l in lines)
-        if merged and body_words < 8:
-            merged[-1][1].extend(lines)
+    if not _used_slide_path:
+        # split_into_sections expects a list of block dicts with "text" and
+        # "block_type" keys.  Headings start new sections; everything else
+        # becomes content lines.
+        # When IR is available use ir_to_sections — it respects the full
+        # heading hierarchy built by build_ir and treats every heading-typed
+        # block as a hard section boundary.
+        if ir_blocks:
+            from extraction.ir_builder import ir_to_sections as _ir_to_sections
+            sections = _ir_to_sections(ir_blocks)
         else:
-            merged.append([heading, lines])
-    sections = [(h, l) for h, l in merged]
-    # Merge genuine subtopics into their parent section
-    sections = build_section_hierarchy(sections)
+            sections = split_into_sections(cleaned_blocks)
+
+    # Merge tiny orphan sections and build hierarchy only for non-slide docs.
+    # Slide sections are already page-bounded and must not be merged.
+    if not _used_slide_path:
+        merged = []
+        for heading, lines in sections:
+            body_words = sum(len(l.split()) for l in lines)
+            if merged and body_words < 8 and not strategy.preserve_structure:
+                merged[-1][1].extend(lines)
+            else:
+                merged.append([heading, list(lines)])
+        sections = [(h, l) for h, l in merged]
+        sections = build_section_hierarchy(sections)
 
     # Drop sections with too little real content
+    # Also merge "Contd." / "Continued" / "(contd)" headings into the previous section.
+    _CONTD_HEADINGS = re.compile(
+        r'^\s*(contd\.?|cont\.?|continued|\(contd\.?\))\s*$', re.IGNORECASE
+    )
     cleaned_sections = []
 
     for heading, lines in sections:
+        # Merge continuation headings into previous section
+        if _CONTD_HEADINGS.match(heading) and cleaned_sections:
+            cleaned_sections[-1][1].extend(lines)
+            continue
 
         body = " ".join(lines)
 
@@ -323,6 +389,22 @@ def generate_summary(text, doc_type_override: str = None):
     # duplicates the H1 we add below. Drop it.
     _title_like = {"study notes", "lecture notes", "class notes", "notes"}
     sections = [(h, l) for h, l in sections if h.strip().lower() not in _title_like]
+
+    # Reference section routing: detect blocks that look like a reference
+    # list and give them a "References" heading instead of leaving them
+    # under a generic section. Uses content_guards.reference_heading().
+    if _cfg.RULE_REFERENCE_ROUTING:
+        from summarization.content_guards import reference_heading as _ref_heading
+        rerouted = []
+        for heading, lines in sections:
+            override = _ref_heading(lines)
+            if override and heading.lower() not in ("references", "bibliography"):
+                rerouted.append((override, lines))
+            else:
+                rerouted.append((heading, lines))
+        sections = rerouted
+
+    # (Slide deck section building moved to before ir_to_sections above)
     # A slide literally titled "Important Formulas" / "Formulas" is just
     # a formula dump — extract_formulas() already pulls the real
     # formulas out of it. Treating it as a normal prose section produces
@@ -419,11 +501,19 @@ def generate_summary(text, doc_type_override: str = None):
             )
             # Apply bullet splitting to prose lines for all doc types
             prose_lines = split_bullets(prose_lines)
+            # Sanitize section lines against prompt injection before any path uses them
+            prose_lines = [sanitize_document_text(l) for l in prose_lines]
+            lines = [sanitize_document_text(l) for l in lines]
 
-            # Structure-preserving path: render bullets verbatim, no sub-headers.
-            # Gated by STUDYMIND_RULE_PRESERVE_STRUCTURE flag.
-            if strategy.preserve_structure and _cfg.RULE_PRESERVE_STRUCTURE:
-                preserved = format_preserved_section(prose_lines)
+            # Structure-preserving / outline-mode path: render bullets verbatim,
+            # no sub-headers, no sentence selection, no DistilBART fallback.
+            # Gated by STUDYMIND_RULE_PRESERVE_STRUCTURE / STUDYMIND_RULE_OUTLINE_MODE.
+            _use_verbatim = (
+                (strategy.preserve_structure and _cfg.RULE_PRESERVE_STRUCTURE)
+                or (getattr(strategy, "outline_mode", False) and _cfg.RULE_OUTLINE_MODE)
+            )
+            if _use_verbatim:
+                preserved = format_preserved_section(lines)   # original lines
                 structured_str = "\n\n".join(structured_parts)
                 body = "\n\n".join(p for p in [structured_str, preserved] if p.strip())
                 if not body or len(body.split()) < 3:
@@ -521,13 +611,20 @@ def generate_summary(text, doc_type_override: str = None):
     if not section_notes:
         return "Unable to generate summary."
 
-    # Prepend resume Details section from page-1 metadata (name, email, links)
+    # Prepend resume Details section from page-1 metadata (name, email, links).
+    # Also drop the auto-generated "Overview" section for preserve_structure docs
+    # since the metadata is now in Details and Overview would just duplicate it.
     if (
         _cfg.RULE_RESUME_DETAILS_SECTION
         and strategy.preserve_structure
         and DOCUMENT_DATA.get("_page1_metadata")
     ):
         details_body = "\n".join(DOCUMENT_DATA["_page1_metadata"])
+        # Drop Overview if it only contains metadata-like content
+        section_notes = [
+            (h, b) for h, b in section_notes
+            if h.lower() != "overview"
+        ]
         section_notes.insert(0, ("Details", details_body))
 
     # Store raw section lines for Quick Revision / Key Takeaways so those
@@ -552,12 +649,15 @@ def generate_summary(text, doc_type_override: str = None):
     # DOCUMENT-LEVEL QUICK REVISION + TAKEAWAYS
     # (only when the strategy calls for them)
     # =====================================
-    if strategy.show_revision:
+    # Outline mode suppresses revision/takeaways (bullets are verbatim; no selection)
+    _outline_active = getattr(strategy, "outline_mode", False) and _cfg.RULE_OUTLINE_MODE
+
+    if strategy.show_revision and not _outline_active:
         quick_revision = generate_quick_revision(section_notes, formulas)
         if quick_revision:
             final_notes += "\n\n---\n\n" + quick_revision
 
-    if strategy.show_key_takeaways and _cfg.RULE_STRATEGY_TAKEAWAYS:
+    if strategy.show_key_takeaways and _cfg.RULE_STRATEGY_TAKEAWAYS and not _outline_active:
         key_takeaways = generate_key_takeaways(section_notes)
         if key_takeaways:
             final_notes += "\n\n" + key_takeaways

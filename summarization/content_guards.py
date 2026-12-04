@@ -90,6 +90,15 @@ def label_is_warranted(label: str, lines: list) -> bool:
     if label == "Definition":
         return any(_DEFN_RE.search(l) or _BOLD_TERM_RE.match(l) for l in lines)
 
+    if label in ("Explanation", "Overview"):
+        # Suppress sub-labels on short sections (< 4 prose sentences) —
+        # slide sections are typically 1-3 bullets; a sub-label would just
+        # echo the heading with no added structure.
+        prose_sents = [l for l in lines if len(l.split()) >= 5
+                       and not l.strip().startswith("-")]
+        if len(prose_sents) < 4:
+            return False
+
     if label == "Example":
         return any(_EXAMPLE_START_RE.match(l) for l in lines)
 
@@ -125,7 +134,9 @@ def reference_heading(lines: list) -> Optional[str]:
 # ---------------------------------------------------------------------------
 
 _LEAD_IN_RE = re.compile(
-    r'(is,|given\s+by|as\s*:|following\s*:|=>\s*|such\s+as\s*:|:)\s*$',
+    # Equation-specific lead-ins only: "is," / "given by" / "as:" / "following:"
+    # A bare ":" at end of a line is NOT a lead-in (it usually precedes a list).
+    r'(is,|given\s+by|as\s*:|following\s*:|=>)\s*$',
     re.IGNORECASE,
 )
 

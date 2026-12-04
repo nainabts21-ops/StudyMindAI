@@ -14,6 +14,25 @@ from summarization.content_guards import (
     reference_heading,
 )
 
+_TERMINAL_PUNCT = (".", "!", "?", ":", ";")
+
+
+def _end_with_period(s: str) -> str:
+    """
+    Append a period only when the string does not already end with terminal
+    punctuation AND does not end with a comma (which would produce ',.').
+    Never adds a period after a hyphen, dash, or comma.
+    """
+    s = s.rstrip()
+    if not s:
+        return s
+    if s[-1] in _TERMINAL_PUNCT:
+        return s
+    if s[-1] in (",", "-", "\u2013", "\u2014"):
+        return s
+    return s + "."
+
+
 _VAR_STOPWORDS = {
     "it", "its", "in", "is", "an", "as", "at", "be", "by", "do",
     "of", "on", "or", "to", "up", "we", "he", "she", "they",
@@ -345,13 +364,20 @@ def generate_topic_explanation(heading, lines, content_type=None, show_per_secti
 
         # Comparison points — bullets are appropriate here
         compare_sents = _sents_by_label("how_it_works", "importance", "example")
-        if compare_sents:
+        if compare_sents and label_is_warranted("Definition", prose_lines):
             bullets = "\n".join(
-                f"- {s.strip().rstrip('.')}."
+                "- " + _end_with_period(s.strip())
                 for s in compare_sents
                 if s.strip()
             )
             parts.append("**Key Points**\n\n" + bullets)
+        elif compare_sents:
+            bullets = "\n".join(
+                "- " + _end_with_period(s.strip())
+                for s in compare_sents
+                if s.strip()
+            )
+            parts.append(bullets)
 
         if formula_lines:
             formula_blocks = [
@@ -417,7 +443,7 @@ def generate_topic_explanation(heading, lines, content_type=None, show_per_secti
             list_items = _sents_by_label("general", "how_it_works", "importance")
             if list_items:
                 bullets = "\n".join(
-                    f"- {s.strip().rstrip('.')}."
+                    "- " + _end_with_period(s.strip())
                     for s in list_items
                     if s.strip()
                 )
@@ -448,7 +474,12 @@ def generate_topic_explanation(heading, lines, content_type=None, show_per_secti
             parts.append("**Formulas**\n\n" + "\n\n".join(formula_blocks))
 
     # ------------------------------------------------------------------
-    # STEP 5: Pseudocode that didn't get handled in a specific branch
+    # STEP 5b: Lead-in without equation placeholder
+    # If a prose line ends with a lead-in phrase and no equation block
+    # follows in this section, insert a placeholder.
+    # ------------------------------------------------------------------
+    # (Lead-in placeholder is handled in renderer.py where page info is available)
+
     # ------------------------------------------------------------------
     # STEP 5: Pseudocode that didn't get handled in a specific branch
     # Only emit "Algorithm" label when there are real pseudocode blocks.
@@ -511,10 +542,31 @@ def generate_topic_explanation(heading, lines, content_type=None, show_per_secti
         key_points = key_points[:4]
 
         if key_points:
-            bullets = "\n".join(f"- {p}." for p in key_points)
+            bullets = "\n".join("- " + _end_with_period(p) for p in key_points)
             parts.append("**Key Points for Revision**\n\n" + bullets)
 
     return "\n\n".join(p for p in parts if p and p.strip())
+
+
+# ---------------------------------------------------------------------------
+# URL piece re-join: "domain.tld /path" -> "domain.tld/path"
+# Structural signal: whitespace immediately before "/" that follows a token
+# with no space (PDF extraction splits URLs across spans/columns).
+# ---------------------------------------------------------------------------
+
+_URL_REJOIN_RE = re.compile(
+    r'((?:https?://)?[\w.-]+\.[a-z]{2,6}(?:/[\w.-]+)*)\s+(/\S+)',
+    re.IGNORECASE,
+)
+
+
+def _rejoin_broken_urls(text: str) -> str:
+    """Re-join URL pieces split by PDF extraction (space before '/')."""
+    prev = None
+    while prev != text:
+        prev = text
+        text = _URL_REJOIN_RE.sub(r'\1\2', text)
+    return text
 
 
 # ---------------------------------------------------------------------------
@@ -551,13 +603,47 @@ def format_preserved_section(lines: list[str]) -> str:
     seen: set[str] = set()
     out_lines: list[str] = []
 
+    def _prep(s: str) -> str:
+        """Apply all pre-processing to a source line before classifying it."""
+        s = _norm_tilde(s)
+        s = _rejoin_broken_urls(s)
+        return s
+
     # First pass: expand multi-bullet source lines into individual lines
+    # _DASH_ENTRY_SPLIT: split "Role \u2013 Org \u2013 Date" into separate lines.
+    # Date ranges (year-year, month-month) are NEVER split.
+    _DASH_ENTRY_SPLIT = re.compile(r'\s+[\u2013\u2014]\s+')
+    _YEAR_RANGE_RE = re.compile(
+        r'\b((?:19|20)\d{2})\s*[\u2013\u2014\u2012-]\s*((?:19|20)\d{2})\b'
+    )
+    _MONTH_RANGE_RE = re.compile(
+        r'\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*'
+        r'\s*[\u2013\u2014\u2012-]\s*'
+        r'(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b',
+        re.IGNORECASE,
+    )
+
     expanded: list[str] = []
     for raw in lines:
         raw = raw.strip()
         if not raw:
             continue
-        raw = _norm_tilde(raw)
+        raw = _prep(raw)
+
+        # Split entry titles on en/em dash when both surrounding parts are
+        # multi-word AND the line is not a date range (year-year, month-month).
+        is_date_range = bool(
+            _YEAR_RANGE_RE.search(raw) or _MONTH_RANGE_RE.search(raw)
+        )
+        dash_parts = _DASH_ENTRY_SPLIT.split(raw)
+        if (
+            len(dash_parts) >= 2
+            and all(len(p.split()) >= 2 for p in dash_parts)
+            and not is_date_range
+        ):
+            expanded.extend(p.strip() for p in dash_parts if p.strip())
+            continue
+
         # Split embedded bullet glyphs (unicode bullets or space-dash-space)
         parts = re.split(r'(?<!\n)(?=[\u2022\u00b7\u25aa\u25b8\u2023\u25e6])'
                         r'|(?<=\s)-\s+(?=[A-Za-z0-9])', raw)
@@ -580,10 +666,15 @@ def format_preserved_section(lines: list[str]) -> str:
 
         if out_lines and not is_bullet and not label_line and not entry_title:
             prev = out_lines[-1]
-            prev_no_term = not prev.rstrip().endswith((".", ":", ";", "!", "?", "-"))
+            prev_stripped = prev.rstrip()
+            # De-hyphenate: trailing hyphen signals word-wrap, join and strip it
+            if prev_stripped.endswith("-") and item and item[0].islower():
+                out_lines[-1] = prev_stripped[:-1] + item
+                continue
+            prev_no_term = not prev_stripped.endswith((".", ":", ";", "!", "?", "-"))
             cur_starts_lower = bool(item and item[0].islower())
             if prev_no_term and cur_starts_lower:
-                out_lines[-1] = prev.rstrip() + " " + item
+                out_lines[-1] = prev_stripped + " " + item
                 continue
 
         if is_bullet:
@@ -595,6 +686,16 @@ def format_preserved_section(lines: list[str]) -> str:
             if key in seen:
                 continue
             seen.add(key)
+            # Skip empty bullets and date/footer-only bullets
+            # (a bullet whose text is only a date pattern or slide number)
+            _DATE_ONLY_RE = re.compile(
+                r'^\d{1,2}[/\-\.]\d{1,2}([/\-\.]\d{2,4})?$'
+                r'|^\d{4}$'
+                r'|^slide\s*\d+$',
+                re.IGNORECASE,
+            )
+            if _DATE_ONLY_RE.match(cleaned):
+                continue
             out_lines.append(f"- {cleaned}")
         else:
             out_lines.append(item)

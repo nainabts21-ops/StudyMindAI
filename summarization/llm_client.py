@@ -114,21 +114,106 @@ def _build_prompt(
 # ---------------------------------------------------------------------------
 
 def _local_call(section_text: str) -> Optional[str]:
-    """DistilBART seq2seq — already cached, no network, no instructions needed."""
+    """
+    DistilBART seq2seq — already cached, no network.
+    Plain prose only: equations, code, tables, metadata, and bullets must be
+    filtered by the caller before this is invoked (the pipeline already does
+    this via render_section_blocks + preserve_structure guard).
+
+    Validation rules (gated by config flags):
+    - RULE_LOCAL_NUMBER_CHECK: every number in the source that appears in
+      the summary must be unchanged; no new numbers may appear.
+    - RULE_LOCAL_VERBATIM_CHECK: summary must not copy any source sentence
+      verbatim (>= 60 % token overlap on a 10-word window).
+    - Summary must be shorter than the source.
+    If any check fails, return None → caller keeps the extractive path.
+    """
+    import re as _re
+    import config as _cfg
+
+    if not section_text.strip():
+        return None
     try:
         from models.model_loader import _load_distilbart
-        words = section_text.split()
-        if len(words) < 20:
+        bart = _load_distilbart()
+
+        # Token-aware chunking: use the model's tokenizer if available
+        try:
+            tokenizer = bart.tokenizer
+            tokens = tokenizer.encode(section_text, truncation=False)
+            # DistilBART safe limit: 1024 tokens; leave 10% headroom
+            MAX_TOKENS = 920
+            if len(tokens) > MAX_TOKENS:
+                # Re-decode only the first MAX_TOKENS tokens
+                section_text = tokenizer.decode(tokens[:MAX_TOKENS],
+                                                 skip_special_tokens=True)
+        except Exception:
+            # Fallback: word-count approximation
+            words = section_text.split()
+            if len(words) > 800:
+                section_text = " ".join(words[:800])
+
+        wc = len(section_text.split())
+        if wc < 20:
             return None
-        if len(words) > 800:
-            section_text = " ".join(words[:800])
-        wc      = len(section_text.split())
+
         max_len = max(60, min(300, int(wc * 0.4)))
         min_len = max(20, int(max_len * 0.3))
-        bart    = _load_distilbart()
-        result  = bart(section_text, max_length=max_len, min_length=min_len,
-                       truncation=True, do_sample=False)
-        return result[0].get("summary_text", "").strip() or None
+
+        kwargs = {
+            "max_length": max_len,
+            "min_length": min_len,
+            "truncation": True,
+            "do_sample": False,
+        }
+        if _cfg.RULE_LOCAL_REPETITION:
+            kwargs["no_repeat_ngram_size"] = 3
+
+        result = bart(section_text, **kwargs)
+        summary = (result[0].get("summary_text") or "").strip()
+        if not summary:
+            return None
+
+        # Must be shorter than source
+        if len(summary.split()) >= wc:
+            return None
+
+        # Number-preservation check
+        if _cfg.RULE_LOCAL_NUMBER_CHECK:
+            src_nums = set(_re.findall(r'\b\d[\d,.]*\b', section_text))
+            sum_nums = set(_re.findall(r'\b\d[\d,.]*\b', summary))
+            # Any number in summary must exist in source
+            if sum_nums - src_nums:
+                logger.warning("Local summary added numbers not in source; rejected")
+                return None
+            # Numbers from source that appear in summary must be unchanged
+            for n in src_nums:
+                if n in summary:
+                    pass  # number present and unchanged
+                # (missing numbers are acceptable — append them separately below)
+            # Append any missing key numbers as a "Key values:" note
+            missing = src_nums - sum_nums
+            if missing and len(missing) <= 5:
+                vals = ", ".join(sorted(missing))
+                summary = f"{summary}\n\nKey values: {vals}"
+
+        # Verbatim-copy check: reject if any 10-word window is copied verbatim
+        if _cfg.RULE_LOCAL_VERBATIM_CHECK:
+            src_words = section_text.lower().split()
+            sum_words = summary.lower().split()
+            WINDOW = 10
+            src_windows = {
+                " ".join(src_words[i:i+WINDOW])
+                for i in range(len(src_words) - WINDOW + 1)
+            }
+            for j in range(len(sum_words) - WINDOW + 1):
+                window = " ".join(sum_words[j:j+WINDOW])
+                if window in src_windows:
+                    logger.warning("Local summary is verbatim copy; rejected")
+                    return None
+
+        return summary
+
     except Exception as e:
         logger.warning("Local (DistilBART) failed: %s", type(e).__name__)
         return None

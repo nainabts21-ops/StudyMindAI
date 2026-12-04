@@ -90,9 +90,12 @@ def to_bullets(text):
     for line in cleaned_lines:
         for sentence in split_sentences(line):
             sentence = sentence.strip(" .")
-
             if len(sentence) >= 4:
-                bullets.append(f"- {sentence}.")
+                # Only add period when not ending with comma/dash/terminal punct
+                end = sentence[-1] if sentence else ""
+                if end not in (".","!","?",":",",","-","\u2013","\u2014"):
+                    sentence = sentence + "."
+                bullets.append(f"- {sentence}")
 
     return "\n".join(bullets)
 
@@ -325,11 +328,11 @@ def _format_sentences_as_prose(sentences):
         if key in seen_lower:
             continue
         seen_lower.add(key)
-        # Ensure terminal punctuation
-        if s[-1] not in ".?!":
+        # Ensure terminal punctuation — but never after a comma or hyphen
+        if s[-1] not in ".?!:" and s[-1] not in (",", "-", "\u2013", "\u2014"):
             s = s + "."
         # Strip leading bullet/dash artifacts
-        s = re.sub(r'^[-•*‣›]\s+', '', s)
+        s = re.sub(r'^[-\u2022*\u2023\u203a]\s+', '', s)
         cleaned.append(s)
 
     if not cleaned:

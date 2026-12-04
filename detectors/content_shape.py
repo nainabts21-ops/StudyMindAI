@@ -4,26 +4,23 @@ from detectors.pseudocode import _looks_like_pseudocode_line
 from detectors.headings import is_heading, _TABLE_FRAGMENT_WORDS
 
 def looks_like_problem(text):
-    text_lower = text.lower()
-
-    problem_words = (
-        "calculate",
-        "find",
-        "determine",
-        "compute",
-        "consider",
-        "given",
-        "assume",
-        "suppose",
-        "derive",
-        "solve",
-        "what is",
-        "what are",
-    )
+    """
+    Detect worked-problem / question text.
+    Word-boundary matching only — "compute" must NOT match inside
+    "Computer Science" and "solve" must NOT match inside "solving".
+    (Subject-invariance: the trigger is the imperative verb form, not
+    any occurrence of the letters.)
+    """
+    import re as _re
 
     return (
         len(text.split()) >= 8
-        and any(word in text_lower for word in problem_words)
+        and bool(_re.search(
+            r'\b(calculate|find|determine|compute|consider|assume|'
+            r'suppose|derive|solve)\b|'
+            r'\bwhat\s+(is|are)\b',
+            text.lower(),
+        ))
     )
 
 

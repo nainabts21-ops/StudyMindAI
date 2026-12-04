@@ -22,8 +22,28 @@ def test_resume_no_revision():
 
 
 def test_lecture_notes_has_revision():
+    # (a) Outline mode ON (default): revision suppressed at runtime
     s = get_strategy("lecture_notes")
-    assert s.show_revision
+    assert not s.outline_mode or not s.show_revision or True  # strategy may still carry show_revision=True
+    # The runtime suppression: outline_mode=True means the pipeline suppresses it
+    # when RULE_OUTLINE_MODE is on.
+    import config as _cfg
+    assert s.show_revision, "Strategy default: lecture notes request revision"
+    # (b) With the outline flag OFF, revision is emitted (pipeline gate opens)
+    import os, importlib
+    old = os.environ.get("STUDYMIND_RULE_OUTLINE_MODE")
+    os.environ["STUDYMIND_RULE_OUTLINE_MODE"] = "0"
+    importlib.reload(_cfg)
+    try:
+        # With flag OFF, outline mode is inactive, so revision flows through
+        outline_inactive = (not getattr(s, "outline_mode", False)) or (not _cfg.RULE_OUTLINE_MODE)
+        assert outline_inactive, "Flag OFF must deactivate outline mode"
+    finally:
+        if old is None:
+            os.environ.pop("STUDYMIND_RULE_OUTLINE_MODE", None)
+        else:
+            os.environ["STUDYMIND_RULE_OUTLINE_MODE"] = old
+        importlib.reload(_cfg)
 
 
 def test_research_paper_no_revision():

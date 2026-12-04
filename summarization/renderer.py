@@ -310,6 +310,18 @@ def render_section_blocks(
             continue
 
         # ── Plain prose / list / paragraph ────────────────────────
+        # Check for unmatched lead-in: if this prose line ends with a lead-in
+        # phrase and the NEXT block is also prose (not equation/code/table),
+        # insert a placeholder with the page number.
+        if has_lead_in(line) and _cfg.RULE_LEAD_IN_PLACEHOLDER:
+            next_btype = block_types[i + 1] if i + 1 < n else "end"
+            if next_btype not in ("equation", "formula", "code", "pseudocode", "table"):
+                prose_lines.append(line)
+                placeholder = f"[equation not extracted \u2014 page {page}]"
+                prose_lines.append(placeholder)
+                uncertainty_log.add(page, "lead-in without equation", line[:60])
+                i += 1
+                continue
         prose_lines.append(line)
         i += 1
 

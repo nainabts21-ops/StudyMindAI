@@ -194,6 +194,16 @@ def clean_text(text: str) -> str:
         )
 
         is_explicit_heading = line.startswith("\x01HEADING\x01")
+        is_block_boundary  = line == "\x01BLOCK\x01"
+
+        # Block boundary: flush current accumulated line, discard the marker.
+        # This prevents lines from different source blocks being joined,
+        # regardless of punctuation. The sentinel never appears in output.
+        if is_block_boundary:
+            if current:
+                merged.append(current)
+                current = ""
+            continue
 
         protect_from_merge = (
             is_explicit_heading
